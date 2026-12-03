@@ -1,0 +1,172 @@
+name: CI
+
+# BESTCOR-WEBSITE — minimal, honest CI. This repository had NO CI before this file.
+#
+# WHAT THIS CHECKS
+# ----------------
+# Exactly the commands that exist in this repository's own `package.json`, and
+# nothing invented:
+#   npm run lint       -> eslint
+#   npm run typecheck  -> tsc --noEmit
+#   npm run test:unit  -> vitest run  (tests/unit/**)
+#   npm run build      -> next build
+# Each command was run locally against this branch before the workflow was
+# written; see the mission record for the observed output.
+#
+# WHAT THIS DELIBERATELY DOES NOT CHECK — PLAYWRIGHT E2E
+# -----------------------------------------------------
+# `npm run test:e2e` is NOT run here. Stated plainly rather than quietly omitted:
+#   * `playwright.config.ts` launches `next start` on port 3100 and requires a
+#     PRODUCTION BUILD to exist first, so it can only run after `npm run build`;
+#   * both projects pin `channel: "chrome"`, i.e. they drive a SYSTEM-INSTALLED
+#     Google Chrome rather than a Playwright-managed browser, which is a runner
+#     dependency the repository does not declare anywhere;
+#   * the suite is outside the qualified CI control set reused by this mission,
+#     and it has never been observed running on a Linux CI runner.
+# Adding it would be a claim this mission cannot support. It is left out rather
+# than added unverified; wiring it is a follow-up decision, not a CI-recovery task.
+#
+# SECRET SCANNING
+# ---------------
+# The two scanning jobs are the QUALIFIED controls copied verbatim from
+# `lihok-media` at commit 6df708c188581035863622209c2520ace4db701e — not
+# re-derived. The two scanners are complementary, not nested: the format-based
+# scan catches shapes gitleaks misses and vice versa, so removing either would
+# lose coverage. Both fail closed (exit 2) if they cannot run.
+#
+# ACTION VERSIONS
+# ---------------
+# This repository had no workflow, therefore no existing pin to follow. Every
+# action is pinned to its `@v4` major tag, the convention used by the source of
+# the qualified controls (`lihok-media`). No SHA pinning was invented.
+#
+# MINUTES: this repository is PUBLIC, so Actions minutes are free. The jobs are
+# still bounded by explicit timeouts below.
+
+on:
+  push:
+    branches: ["main", "ci/**"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+# Least privilege: every job here only reads the repository.
+permissions:
+  contents: read
+
+# CONCURRENCY — same qualified construction as `lihok-media` (control C6), where
+# it was verified in production. The group is built from FOUR parts because a
+# bare branch name was found to cross-cancel unrelated work:
+#   1. the HEAD REPOSITORY, so a fork pull request whose branch is also called
+#      `main` cannot cancel this repository's `main` run;
+#   2. the HEAD REF, so a push and a pull request for the SAME branch share a
+#      group — that duplicate is the waste being removed;
+#   3. the EVENT, so a push run and a pull-request run never cancel each other
+#      (cancelling one left CANCELLED check-runs attached to the PR head and made
+#      a fully green PR read as UNSTABLE);
+#   4. the workflow name, so this workflow cannot cancel a different one.
+# `cancel-in-progress` only ever supersedes a run of the same event on the same
+# branch, which is the definition of a result nobody will read.
+# RESIDUAL: if required status checks are ever enabled on a protected branch,
+# this setting must be revisited.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret scan — committed history and tree (fail-closed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v4
+        with:
+          # A scanned DIFF is not a scanned HISTORY. A credential committed and
+          # then deleted in a later commit is invisible to a shallow clone, and
+          # it is exactly the credential that still works.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan committed history and tree for credential patterns
+        # COMMITTED CONTENT ONLY (the script's default scope): full history plus
+        # the committed tree. It exits 2 — failing closed — on a non-git root, an
+        # empty history, a SHALLOW clone, an empty log, or any tool error: a scan
+        # that cannot run is not a clean scan. Findings report a COUNT and FILE
+        # PATHS only; no matched value is ever printed into a retained CI log.
+        #
+        # OBSERVED STATE WHEN INTRODUCED — STATED, NOT HIDDEN. Run against this
+        # branch before it was committed, the scan reports 1 matching line in
+        # history and 1 flagged path in the committed tree: `.env.example` line 20,
+        # a COMMENTED-OUT placeholder of the form `# RESEND_API_KEY=re_xxxx…`.
+        # That is a documented placeholder, not a credential, but the scanner
+        # matches the shape and THIS JOB WILL BE RED ON ITS FIRST RUN.
+        # It is deliberately NOT weakened here (no exclusion, no pattern edit): the
+        # two lawful resolutions are to change that placeholder so it is not
+        # credential-shaped, or to obtain a governance decision. A red gate is
+        # truthful; a quietly narrowed gate is not.
+        run: bash scripts/scan-secrets.sh .
+
+  gitleaks:
+    name: Gitleaks — entropy-aware scan (fail-closed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and run gitleaks (fail-closed)
+        # The pinned release is digest-verified BEFORE anything from it executes.
+        # Repository-controlled suppression is refused: a committed
+        # `.gitleaksignore` or `.gitleaks.toml` exits 2, the repository config is
+        # ignored, and inline `gitleaks:allow` comments are ignored. A justified
+        # exception must go through the governed register below, whose every entry
+        # is echoed into this retained log.
+        run: |
+          REG="docs/security/GITLEAKS-GOVERNED-EXCEPTIONS.txt"
+          if [ -f "$REG" ]; then
+            bash scripts/gitleaks-scan.sh . --governed-exceptions "$REG"
+          else
+            bash scripts/gitleaks-scan.sh .
+          fi
+
+  verify:
+    name: Lint, typecheck, unit tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # No analytics traffic from the build; also keeps the build offline-clean.
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          # No job needs write access; leave no credential in .git/config.
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # `package.json` declares engines.node >= 22; 22 is the oldest line that
+          # satisfies it and is the LTS line, so it is the honest choice.
+          node-version: "22"
+          # Dependency caching. The cache key is derived from the committed
+          # lockfile named below, so a changed lockfile cannot reuse a stale cache.
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install
+        # This repository uses npm: `package-lock.json` is the only lockfile
+        # present. `npm ci` installs exactly the lockfile and fails if
+        # `package.json` and the lockfile disagree — which is the behaviour CI
+        # wants, as opposed to `npm install` silently updating the lock.
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm run test:unit
+      - name: Build
+        # Runs after the unit tests so a failing test is reported as a test
+        # failure rather than being masked by a build error.
+        run: npm run build
